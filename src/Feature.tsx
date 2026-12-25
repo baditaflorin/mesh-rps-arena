@@ -12,35 +12,13 @@ import {
   type MeshConfig,
   type YRoom,
 } from "@baditaflorin/mesh-common";
+import { judge, type Match, type Throw, type Verdict } from "./judge";
 
 type Props = { room: YRoom | null; config: MeshConfig };
-
-type Throw = "rock" | "paper" | "scissors";
-type Match = {
-  p1: string;
-  p2: string;
-  p1Commit?: string;
-  p2Commit?: string;
-  p1Reveal?: { throw: Throw; salt: string };
-  p2Reveal?: { throw: Throw; salt: string };
-  winner?: string | "draw";
-  ts: number;
-};
 
 const NAME_KEY = "displayName";
 const secretKey = (m: string, peerId: string) => `rps:secret:${peerId}:${m}`;
 const matchKey = (a: string, b: string) => (a < b ? `${a}|${b}` : `${b}|${a}`);
-
-function decideWinner(a: Throw, b: Throw, aId: string, bId: string): string | "draw" {
-  if (a === b) return "draw";
-  if (
-    (a === "rock" && b === "scissors") ||
-    (a === "paper" && b === "rock") ||
-    (a === "scissors" && b === "paper")
-  )
-    return aId;
-  return bId;
-}
 
 export function Feature({ room, config }: Props) {
   if (!room) {
@@ -128,38 +106,47 @@ function Body({ room, config }: { room: YRoom; config: MeshConfig }) {
     if (!expected) return;
     const ok = await verifyReveal(expected, { salt, payload: t });
     if (!ok) return;
-    let updated: Match = isP1
-      ? { ...m, p1Reveal: { throw: t, salt } }
-      : { ...m, p2Reveal: { throw: t, salt } };
-    if (updated.p1Reveal && updated.p2Reveal) {
-      updated.winner = decideWinner(updated.p1Reveal.throw, updated.p2Reveal.throw, m.p1, m.p2);
-    }
+    // Read again: the other phone may have revealed while this one was checking.
+    const now = matches.get(k) ?? m;
+    const updated: Match = isP1
+      ? { ...now, p1Reveal: { throw: t, salt } }
+      : { ...now, p2Reveal: { throw: t, salt } };
+    const verdict = await judge(updated);
+    if (verdict?.winner) updated.winner = verdict.winner;
     matches.set(k, updated);
   };
 
   const myPayload = makeScanPayload(room.roomId, room.peerId, name.trim() || "anon");
 
-  // Award XP once per finished match — p1 of the lexically-lower pair is the
-  // canonical scorer so two peers can't double-award.
+  // Every phone checks both throws against their locks by itself; nobody has to
+  // believe the result that the other phone wrote down.
+  const [verdicts, setVerdicts] = useState<Record<string, Verdict>>({});
+  // XP is awarded once per match: p1 is the canonical scorer, so two peers
+  // can't double-award.
   const awardedRef = useRef<Set<string>>(new Set());
   useEffect(() => {
-    const cb = () => {
-      matches.forEach((m, k) => {
-        if (!m.winner || m.winner === "draw") return;
-        if (awardedRef.current.has(k)) return;
-        if (m.p1 !== room.peerId) return;
-        awardedRef.current.add(k);
-        awardTargetRef.current = m.winner;
-        try {
-          xp.awardTo(m.winner, 1);
-        } finally {
-          awardTargetRef.current = null;
-        }
-      });
+    let gone = false;
+    const check = async (m: Match, k: string) => {
+      const verdict = await judge(m);
+      if (!verdict || gone) return;
+      setVerdicts((all) => ({ ...all, [k]: verdict }));
+      if (!verdict.winner || verdict.winner === "draw") return;
+      if (awardedRef.current.has(k) || m.p1 !== room.peerId) return;
+      awardedRef.current.add(k);
+      awardTargetRef.current = verdict.winner;
+      try {
+        xp.awardTo(verdict.winner, 1);
+      } finally {
+        awardTargetRef.current = null;
+      }
     };
+    const cb = () => matches.forEach((m, k) => void check(m, k));
     matches.observe(cb);
     cb();
-    return () => matches.unobserve(cb);
+    return () => {
+      gone = true;
+      matches.unobserve(cb);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [room.peerId]);
 
@@ -231,7 +218,7 @@ function Body({ room, config }: { room: YRoom; config: MeshConfig }) {
 
       <QRExchange
         myPayload={myPayload}
-        showLabel="invite QR — scan from another device to join this room"
+        showLabel="your code"
         scanLabel="scan to challenge"
         persistVisibilityKey={`${config.storagePrefix}:qr:visible`}
         onScan={(parsed) => challenge(parsed.peerId, parsed.extra ?? undefined)}
@@ -250,7 +237,8 @@ function Body({ room, config }: { room: YRoom; config: MeshConfig }) {
               const oppCommit = isP1 ? m.p2Commit : m.p1Commit;
               const myReveal = isP1 ? m.p1Reveal : m.p2Reveal;
               const oppReveal = isP1 ? m.p2Reveal : m.p1Reveal;
-              const phase: string = m.winner
+              const verdict = verdicts[m.k];
+              const phase: string = verdict
                 ? "finished"
                 : myReveal || oppReveal
                   ? "revealing"
@@ -264,7 +252,7 @@ function Body({ room, config }: { room: YRoom; config: MeshConfig }) {
                   <strong>
                     vs {names.get(opp) ?? opp.slice(0, 6)} · {phase}
                   </strong>
-                  {!myCommit && !m.winner && (
+                  {!myCommit && !verdict && (
                     <div className="rps-throws">
                       {(["rock", "paper", "scissors"] as Throw[]).map((t) => (
                         <button
@@ -283,16 +271,26 @@ function Body({ room, config }: { room: YRoom; config: MeshConfig }) {
                       reveal my throw
                     </button>
                   )}
-                  {m.winner && (
+                  {verdict?.winner && (
                     <p>
                       result: {m.p1Reveal?.throw} vs {m.p2Reveal?.throw} →{" "}
                       <strong>
-                        {m.winner === "draw"
+                        {verdict.winner === "draw"
                           ? "draw"
-                          : m.winner === room.peerId
+                          : verdict.winner === room.peerId
                             ? "you win 🏆"
                             : "you lose"}
                       </strong>
+                      <br />
+                      Your phone checked both throws: they are the ones that were locked.
+                    </p>
+                  )}
+                  {verdict && !verdict.winner && (
+                    <p role="alert">
+                      {verdict.broken.includes(room.peerId)
+                        ? "Your throw is not the one that was locked."
+                        : "The other throw is not the one that was locked."}{" "}
+                      This match does not count.
                     </p>
                   )}
                 </li>
